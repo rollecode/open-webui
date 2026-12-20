@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { getContext } from 'svelte';
 	import PromptSuggestions from './PromptSuggestions.svelte';
+	import { resolveLocalizedPromptSuggestions } from '$lib/utils/localizedContent';
 
 	const i18n = getContext<any>('i18n');
 
@@ -17,9 +18,7 @@
 		locale !== '' && Array.isArray(localizedPromptSuggestions?.[locale]?.suggestion_prompts);
 
 	$: localePrompts = clone(
-		hasCustomLocalePrompts
-			? localizedPromptSuggestions[locale].suggestion_prompts
-			: promptSuggestions
+		resolveLocalizedPromptSuggestions(promptSuggestions, localizedPromptSuggestions, locale)
 	);
 
 	const updateLocalePrompts = (suggestions) => {
@@ -65,7 +64,7 @@
 					title={localeLabel}
 					type="button"
 					{disabled}
-					class="hover:text-gray-900 disabled:opacity-40 dark:hover:text-gray-100"
+					class="hover:text-base-900 disabled:opacity-40 dark:hover:text-base-100"
 					on:click={useDefault}
 				>
 					{$i18n.t('Use default')}

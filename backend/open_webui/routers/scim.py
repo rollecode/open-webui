@@ -20,12 +20,16 @@ from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
 from open_webui.env import SCIM_AUTH_PROVIDER
 from open_webui.internal.db import get_async_session
+from open_webui.models.auths import Auths
+from open_webui.models.chats import Chats
 from open_webui.models.groups import GroupModel, Groups, GroupHierarchyError
 from open_webui.models.users import UserModel, Users
+from open_webui.runs import stop_item_runs
 from open_webui.utils.auth import (
     decode_token,
     get_admin_user,
     get_current_user,
+    get_password_hash,
     get_verified_user,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -275,7 +279,7 @@ def get_scim_auth(request: Request, authorization: Optional[str] = Header(None))
 
         # Check if SCIM is enabled
         enable_scim = getattr(request.app.state, 'ENABLE_SCIM', False)
-        log.info('SCIM auth check - raw ENABLE_SCIM: %s, type: %s', enable_scim, type(enable_scim))
+        log.debug('SCIM auth check - raw ENABLE_SCIM: %s, type: %s', enable_scim, type(enable_scim))
 
         if not enable_scim:
             raise HTTPException(
@@ -333,6 +337,12 @@ def get_scim_provider() -> str:
     return SCIM_AUTH_PROVIDER
 
 
+def get_quoted_value(expression: str) -> Optional[str]:
+    """Return the one quoted value in a SCIM eq clause, or None."""
+    parts = expression.split('"')
+    return parts[1] if len(parts) == 3 else None
+
+
 async def find_user_by_external_id(external_id: str, db=None) -> Optional[UserModel]:
     """Find a user by SCIM externalId, falling back to OAuth sub match."""
     provider = get_scim_provider()
@@ -342,6 +352,21 @@ async def find_user_by_external_id(external_id: str, db=None) -> Optional[UserMo
 
     # Fallback: check if externalId matches an existing OAuth sub (account linking)
     return await Users.get_user_by_oauth_sub(provider, external_id, db=db)
+
+
+async def set_scim_active(request: Request, user: UserModel, active: bool, db) -> UserModel:
+    """SCIM's active flag archives or restores the user. It never touches an admin: a routine IdP sync or
+    misconfiguration must not lock out a locally-provisioned admin; admins are archived from the admin page."""
+    if user.role == 'admin' or active == (not user.archived_at):
+        return user
+    try:
+        user = await Users.set_archived(user.id, None if active else 'scim', db=db) or user
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from None
+    await publish_event(
+        request, EVENTS.USER_RESTORED if active else EVENTS.USER_ARCHIVED, subject_id=user.id, source='scim'
+    )
+    return user
 
 
 async def user_to_scim(user: UserModel, request: Request, db=None) -> SCIMUser:
@@ -374,7 +399,7 @@ async def user_to_scim(user: UserModel, request: Request, db=None) -> SCIMUser:
         ),
         displayName=user.name,
         emails=[SCIMEmail(value=user.email)],
-        active=user.role != 'pending',
+        active=not user.archived_at and user.role != 'pending',
         photos=([SCIMPhoto(value=user.profile_image_url)] if user.profile_image_url else None),
         groups=groups if groups else None,
         meta=SCIMMeta(
@@ -388,18 +413,23 @@ async def user_to_scim(user: UserModel, request: Request, db=None) -> SCIMUser:
 
 async def group_to_scim(group: GroupModel, request: Request, db=None) -> SCIMGroup:
     """Convert internal Group model to SCIM Group"""
-    member_ids = await Groups.get_group_user_ids_by_id(group.id, db) or []
+    excluded_attributes = {
+        attribute.strip().lower() for attribute in request.query_params.get('excludedAttributes', '').split(',')
+    }
+    members = None
+    if 'members' not in excluded_attributes:
+        member_ids = await Groups.get_group_user_ids_by_id(group.id, db) or []
 
-    # Batch-fetch all users to avoid N+1 queries
-    users = await Users.get_users_by_user_ids(member_ids, db=db) if member_ids else []
-    members = [
-        SCIMGroupMember(
-            value=user.id,
-            ref=f'{request.base_url}api/v1/scim/v2/Users/{user.id}',
-            display=user.name,
-        )
-        for user in users
-    ]
+        # Batch-fetch all users to avoid N+1 queries
+        users = await Users.get_users_by_user_ids(member_ids, db=db) if member_ids else []
+        members = [
+            SCIMGroupMember(
+                value=user.id,
+                ref=f'{request.base_url}api/v1/scim/v2/Users/{user.id}',
+                display=user.name,
+            )
+            for user in users
+        ]
 
     return SCIMGroup(
         id=group.id,
@@ -533,12 +563,16 @@ async def get_users(
     if filter:
         # Simple filter parsing - supports userName eq, externalId eq
         if 'userName eq' in filter:
-            email = filter.split('"')[1]
+            email = get_quoted_value(filter)
+            if email is None:
+                return scim_error(400, f'Invalid filter: {filter}', 'invalidFilter')
             response = await Users.get_scim_users(filter={'email': email}, limit=1, db=db)
             users_list = response['users']
             total = response['total']
         elif 'externalId eq' in filter:
-            external_id = filter.split('"')[1]
+            external_id = get_quoted_value(filter)
+            if external_id is None:
+                return scim_error(400, f'Invalid filter: {filter}', 'invalidFilter')
             user = await find_user_by_external_id(external_id, db=db)
             users_list = [user] if user else []
             total = 1 if user else 0
@@ -620,9 +654,6 @@ async def create_user(
             detail=f'User with email {email} already exists',
         )
 
-    # Create user
-    user_id = str(uuid.uuid4())
-
     # Parse name if provided
     name = user_data.displayName
     if user_data.name:
@@ -636,12 +667,12 @@ async def create_user(
     if user_data.photos and len(user_data.photos) > 0:
         profile_image = user_data.photos[0].value
 
-    new_user = await Users.insert_new_user(
-        id=user_id,
-        name=name,
+    new_user = await Auths.insert_new_auth(
         email=email,
+        password=await get_password_hash(str(uuid.uuid4())),
+        name=name,
         profile_image_url=profile_image,
-        role='user' if user_data.active else 'pending',
+        role='user',
         db=db,
     )
 
@@ -651,7 +682,7 @@ async def create_user(
             detail='Failed to create user',
         )
 
-    new_user = await Users.update_user_scim_by_id(user_id, get_scim_provider(), user_data.externalId, db=db)
+    new_user = await Users.update_user_scim_by_id(new_user.id, get_scim_provider(), user_data.externalId, db=db)
     if not new_user:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -669,6 +700,7 @@ async def create_user(
             'external_id': user_data.externalId,
         },
     )
+    new_user = await set_scim_active(request, new_user, user_data.active, db)
 
     return await user_to_scim(new_user, request, db=db)
 
@@ -706,11 +738,9 @@ async def update_user(
     if user_data.emails and len(user_data.emails) > 0:
         update_data['email'] = user_data.emails[0].value
 
-    # Do not let SCIM's active flag demote an existing admin: a routine IdP sync or misconfiguration
-    # must not silently strip a locally-provisioned admin's role and lock the instance out. Admin
-    # role changes go through the dedicated admin endpoints, not SCIM provisioning.
-    if user_data.active is not None and user.role != 'admin':
-        update_data['role'] = 'user' if user_data.active else 'pending'
+    # Users SCIM deactivated before archiving existed are pending: active brings them back as users.
+    if user_data.active and user.role == 'pending':
+        update_data['role'] = 'user'
 
     if user_data.photos and len(user_data.photos) > 0:
         update_data['profile_image_url'] = user_data.photos[0].value
@@ -727,6 +757,9 @@ async def update_user(
         provider = get_scim_provider()
         await Users.update_user_scim_by_id(user_id, provider, user_data.externalId, db=db)
         updated_user = await Users.get_user_by_id(user_id, db=db)
+
+    if user_data.active is not None:
+        updated_user = await set_scim_active(request, updated_user, user_data.active, db)
 
     updated_fields = list(update_data.keys()) + (['externalId'] if user_data.externalId else [])
     role_changed = updated_user.role != user.role
@@ -770,6 +803,7 @@ async def patch_user(
         )
 
     update_data = {}
+    active = None
     fields = {
         'userName': 'email',
         'displayName': 'name',
@@ -800,9 +834,7 @@ async def patch_user(
             if path == 'active':
                 if not isinstance(value, bool):
                     return scim_error(400, 'active must be a boolean', 'invalidValue')
-                # Same guard as update_user: never demote an existing admin via SCIM.
-                if user.role != 'admin':
-                    update_data['role'] = 'user' if value else 'pending'
+                active = value
             elif path in fields:
                 if not isinstance(value, str):
                     return scim_error(400, f'{path} must be a string', 'invalidValue')
@@ -816,6 +848,10 @@ async def patch_user(
                 update_data['scim'] = scim
             else:
                 return scim_error(400, f'Unsupported PATCH path: {path}', 'invalidPath')
+
+    # As in update_user: active brings a user SCIM deactivated before archiving back as a user.
+    if active and user.role == 'pending':
+        update_data['role'] = 'user'
 
     # Validate all operations before persisting once, and leave identical writes unchanged.
     update_data = {key: value for key, value in update_data.items() if value != getattr(user, key)}
@@ -832,6 +868,9 @@ async def patch_user(
             )
     else:
         updated_user = user
+
+    if active is not None:
+        updated_user = await set_scim_active(request, updated_user, active, db)
 
     role_changed = updated_user.role != user.role
 
@@ -871,12 +910,24 @@ async def delete_user(
             detail=f'User {user_id} not found',
         )
 
-    success = await Users.delete_user_by_id(user_id, db=db)
+    # An IdP prune must not lock the instance out by deleting an admin.
+    if user.role == 'admin':
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=ERROR_MESSAGES.ACTION_PROHIBITED,
+        )
+
+    chat_ids = await Chats.get_chat_ids_by_user_id(user_id, db=db)
+    success = await Auths.delete_auth_by_id(user_id, db=db)
     if not success:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail='Failed to delete user',
         )
+
+    # Delete first so stopped sub-agents have no chat to report back to.
+    for chat_id in chat_ids:
+        await stop_item_runs(request.app.state.redis, chat_id)
 
     await publish_event(
         request,
@@ -890,7 +941,7 @@ async def delete_user(
 
 
 # Groups endpoints
-@router.get('/Groups', response_model=SCIMListResponse)
+@router.get('/Groups', response_model=SCIMListResponse, response_model_exclude_none=True)
 async def get_groups(
     request: Request,
     startIndex: int = Query(1),
@@ -908,7 +959,9 @@ async def get_groups(
     # Get groups, applying filter if provided
     if filter:
         if 'displayName eq' in filter:
-            display_name = filter.split('"')[1]
+            display_name = get_quoted_value(filter)
+            if display_name is None:
+                return scim_error(400, f'Invalid filter: {filter}', 'invalidFilter')
             group = await Groups.get_group_by_name(display_name, db=db)
             groups_list = [group] if group else []
         else:
@@ -934,7 +987,7 @@ async def get_groups(
     )
 
 
-@router.get('/Groups/{group_id}', response_model=SCIMGroup)
+@router.get('/Groups/{group_id}', response_model=SCIMGroup, response_model_exclude_none=True)
 async def get_group(
     group_id: str,
     request: Request,
@@ -952,9 +1005,17 @@ async def get_group(
     return await group_to_scim(group, request, db=db)
 
 
+def validate_display_name(display_name: Any) -> None:
+    """Reject a group displayName that is not a non-empty string."""
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise GroupHierarchyError('displayName must be a non-empty string')
+
+
 async def validate_user_members(members, db):
     ids = []
     for member in members or []:
+        if not isinstance(member, (dict, SCIMGroupMember)):
+            raise GroupHierarchyError('Members must be a list of users.')
         value = member if isinstance(member, dict) else member.model_dump(by_alias=True)
         if value.get('type') not in (None, 'User') or '/Groups/' in (value.get('$ref') or ''):
             raise GroupHierarchyError('Only direct User members are supported by SCIM.')
@@ -965,7 +1026,7 @@ async def validate_user_members(members, db):
         raise GroupHierarchyError('One or more member users were not found.')
 
 
-@router.post('/Groups', response_model=SCIMGroup, status_code=status.HTTP_201_CREATED)
+@router.post('/Groups', response_model=SCIMGroup, response_model_exclude_none=True, status_code=status.HTTP_201_CREATED)
 async def create_group(
     request: Request,
     group_data: SCIMGroupCreateRequest,
@@ -973,6 +1034,7 @@ async def create_group(
     db: AsyncSession = Depends(get_async_session),
 ):
     """Create SCIM Group"""
+    validate_display_name(group_data.displayName)
     await validate_user_members(group_data.members, db)
     # Extract member IDs
     member_ids = []
@@ -1036,7 +1098,7 @@ async def create_group(
     return await group_to_scim(new_group, request, db=db)
 
 
-@router.put('/Groups/{group_id}', response_model=SCIMGroup)
+@router.put('/Groups/{group_id}', response_model=SCIMGroup, response_model_exclude_none=True)
 async def update_group(
     group_id: str,
     request: Request,
@@ -1045,6 +1107,8 @@ async def update_group(
     db: AsyncSession = Depends(get_async_session),
 ):
     """Update SCIM Group (full update)"""
+    if 'displayName' in group_data.model_fields_set:
+        validate_display_name(group_data.displayName)
     await validate_user_members(group_data.members, db)
     group = await Groups.get_group_by_id(group_id, db=db)
     if not group:
@@ -1107,7 +1171,7 @@ async def update_group(
     return await group_to_scim(updated_group, request, db=db)
 
 
-@router.patch('/Groups/{group_id}', response_model=SCIMGroup)
+@router.patch('/Groups/{group_id}', response_model=SCIMGroup, response_model_exclude_none=True)
 async def patch_group(
     group_id: str,
     request: Request,
@@ -1138,6 +1202,11 @@ async def patch_group(
             if not isinstance(operation.value, list):
                 raise GroupHierarchyError('Members must be a list of users.')
             await validate_user_members(operation.value, db)
+        if operation.path == 'displayName' and operation.op.lower() == 'replace':
+            validate_display_name(operation.value)
+        if operation.path and operation.path.startswith('members[value eq') and operation.op.lower() == 'remove':
+            if not get_quoted_value(operation.path):
+                return scim_error(400, f'Invalid PATCH path: {operation.path}', 'invalidPath')
 
     for operation in patch_data.Operations:
         op = operation.op.lower()
@@ -1146,7 +1215,7 @@ async def patch_group(
 
         if op == 'replace':
             if path == 'displayName':
-                update_form.name = value
+                update_form.name = value.strip()
             elif path == 'members':
                 # Replace all members
                 old_member_ids = set(await Groups.get_group_user_ids_by_id(group_id, db) or [])
@@ -1160,14 +1229,14 @@ async def patch_group(
             if path == 'members':
                 # Add members
                 if isinstance(value, list):
-                    for member in value:
-                        if isinstance(member, dict) and 'value' in member:
-                            await Groups.add_users_to_group(group_id, [member['value']], db=db)
-                            added_member_ids.append(member['value'])
+                    member_ids = [member['value'] for member in value if isinstance(member, dict) and 'value' in member]
+                    if member_ids:
+                        await Groups.add_users_to_group(group_id, member_ids, db=db)
+                        added_member_ids.extend(member_ids)
         elif op == 'remove':
             if path and path.startswith('members[value eq'):
                 # Remove specific member
-                member_id = path.split('"')[1]
+                member_id = get_quoted_value(path)
                 await Groups.remove_users_from_group(group_id, [member_id], db=db)
                 removed_member_ids.append(member_id)
 

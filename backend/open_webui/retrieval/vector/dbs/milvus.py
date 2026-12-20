@@ -17,6 +17,7 @@ from open_webui.config import (
     MILVUS_INDEX_TYPE,
     MILVUS_IVF_FLAT_NLIST,
     MILVUS_METRIC_TYPE,
+    MILVUS_SERVER_PEM_PATH,
     MILVUS_TOKEN,
     MILVUS_URI,
 )
@@ -244,9 +245,11 @@ class MilvusClient(VectorDBBase):
     def __init__(self):
         self.collection_prefix = 'open_webui'
         if MILVUS_TOKEN is None:
-            self.client = Client(uri=MILVUS_URI, db_name=MILVUS_DB)
+            self.client = Client(uri=MILVUS_URI, db_name=MILVUS_DB, server_pem_path=MILVUS_SERVER_PEM_PATH)
         else:
-            self.client = Client(uri=MILVUS_URI, db_name=MILVUS_DB, token=MILVUS_TOKEN)
+            self.client = Client(
+                uri=MILVUS_URI, db_name=MILVUS_DB, token=MILVUS_TOKEN, server_pem_path=MILVUS_SERVER_PEM_PATH
+            )
         if ENABLE_DB_MIGRATIONS:
             collections = {
                 collection_name_full.removesuffix(BM25_STAGING_SUFFIX)
@@ -357,7 +360,7 @@ class MilvusClient(VectorDBBase):
         index_type = MILVUS_INDEX_TYPE.upper()
         metric_type = MILVUS_METRIC_TYPE.upper()
 
-        log.info('Using Milvus index type: %s, metric type: %s', index_type, metric_type)
+        log.debug('Using Milvus index type: %s, metric type: %s', index_type, metric_type)
 
         index_creation_params = {}
         if index_type == 'HNSW':
@@ -365,18 +368,18 @@ class MilvusClient(VectorDBBase):
                 'M': MILVUS_HNSW_M,
                 'efConstruction': MILVUS_HNSW_EFCONSTRUCTION,
             }
-            log.info('HNSW params: %s', index_creation_params)
+            log.debug('HNSW params: %s', index_creation_params)
         elif index_type == 'IVF_FLAT':
             index_creation_params = {'nlist': MILVUS_IVF_FLAT_NLIST}
-            log.info('IVF_FLAT params: %s', index_creation_params)
+            log.debug('IVF_FLAT params: %s', index_creation_params)
         elif index_type == 'DISKANN':
             index_creation_params = {
                 'max_degree': MILVUS_DISKANN_MAX_DEGREE,
                 'search_list_size': MILVUS_DISKANN_SEARCH_LIST_SIZE,
             }
-            log.info('DISKANN params: %s', index_creation_params)
+            log.debug('DISKANN params: %s', index_creation_params)
         elif index_type in ['FLAT', 'AUTOINDEX']:
-            log.info('Using %s index with no specific build-time params.', index_type)
+            log.debug('Using %s index with no specific build-time params.', index_type)
         else:
             log.warning(
                 f"Unsupported MILVUS_INDEX_TYPE: '{index_type}'. "
@@ -409,6 +412,14 @@ class MilvusClient(VectorDBBase):
         # Check if the collection exists based on the collection name.
         collection_name = collection_name.replace('-', '_')
         return self.client.has_collection(collection_name=f'{self.collection_prefix}_{collection_name}')
+
+    def list_collections(self) -> list[str]:
+        prefix = f'{self.collection_prefix}_'
+        return [
+            collection_name_full[len(prefix) :]
+            for collection_name_full in self.client.list_collections()
+            if collection_name_full.startswith(prefix) and not collection_name_full.endswith(BM25_STAGING_SUFFIX)
+        ]
 
     def delete_collection(self, collection_name: str):
         # Delete the collection based on the collection name.
@@ -486,7 +497,7 @@ class MilvusClient(VectorDBBase):
             hybrid_bm25_weight=hybrid_bm25_weight,
         )
 
-    def query(self, collection_name: str, filter: dict, limit: int = -1):
+    def query(self, collection_name: str, filter: dict, limit: Optional[int] = None):
         collection_name = collection_name.replace('-', '_')
         if not self.has_collection(collection_name):
             log.warning(f'Query attempted on non-existent collection: {self.collection_prefix}_{collection_name}')
@@ -504,7 +515,7 @@ class MilvusClient(VectorDBBase):
         self.client.load_collection(collection_name=f'{self.collection_prefix}_{collection_name}')
 
         try:
-            log.info(
+            log.debug(
                 "Querying collection %s_%s with filter: '%s', limit: %s",
                 self.collection_prefix,
                 collection_name,
@@ -521,7 +532,7 @@ class MilvusClient(VectorDBBase):
                     'text',
                     'metadata',
                 ],
-                limit=limit if limit > 0 else -1,
+                limit=limit if limit and limit > 0 else -1,
             )
 
             all_results = []
@@ -555,7 +566,7 @@ class MilvusClient(VectorDBBase):
         # Insert the items into the collection, if the collection does not exist, it will be created.
         collection_name = collection_name.replace('-', '_')
         if not self.client.has_collection(collection_name=f'{self.collection_prefix}_{collection_name}'):
-            log.info('Collection %s_%s does not exist. Creating now.', self.collection_prefix, collection_name)
+            log.debug('Collection %s_%s does not exist. Creating now.', self.collection_prefix, collection_name)
             if not items:
                 log.error(
                     f'Cannot create collection {self.collection_prefix}_{collection_name} without items to determine dimension.'
@@ -563,7 +574,7 @@ class MilvusClient(VectorDBBase):
                 raise ValueError('Cannot create Milvus collection without items to determine vector dimension.')
             self._create_collection(collection_name=collection_name, dimension=len(items[0]['vector']))
 
-        log.info('Inserting %s items into collection %s_%s.', len(items), self.collection_prefix, collection_name)
+        log.debug('Inserting %s items into collection %s_%s.', len(items), self.collection_prefix, collection_name)
         has_bm25 = _has_bm25_field(self.client, f'{self.collection_prefix}_{collection_name}')
         data = []
         for item in items:
@@ -594,7 +605,7 @@ class MilvusClient(VectorDBBase):
         # Update the items in the collection, if the items are not present, insert them. If the collection does not exist, it will be created.
         collection_name = collection_name.replace('-', '_')
         if not self.client.has_collection(collection_name=f'{self.collection_prefix}_{collection_name}'):
-            log.info(
+            log.debug(
                 'Collection %s_%s does not exist for upsert. Creating now.', self.collection_prefix, collection_name
             )
             if not items:
@@ -606,7 +617,7 @@ class MilvusClient(VectorDBBase):
                 )
             self._create_collection(collection_name=collection_name, dimension=len(items[0]['vector']))
 
-        log.info('Upserting %s items into collection %s_%s.', len(items), self.collection_prefix, collection_name)
+        log.debug('Upserting %s items into collection %s_%s.', len(items), self.collection_prefix, collection_name)
         has_bm25 = _has_bm25_field(self.client, f'{self.collection_prefix}_{collection_name}')
         data = []
         for item in items:

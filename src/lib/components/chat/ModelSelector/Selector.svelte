@@ -1,4 +1,8 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
+	import Comments from '$lib/components/comments/Comments.svelte';
+	import type { CommentsRequest } from '$lib/components/comments/CommentsPanel.svelte';
+	let comments: CommentsRequest | null = null;
 	import { marked } from 'marked';
 	import Fuse from 'fuse.js';
 	import { autoUpdate, computePosition, flip, offset, shift, size } from '@floating-ui/dom';
@@ -11,7 +15,7 @@
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import { flyAndScale } from '$lib/utils/transitions';
 
-	import { createEventDispatcher, onMount, getContext, tick } from 'svelte';
+	import { getContext, tick } from 'svelte';
 
 	import { deleteModel, getOllamaVersion, pullModel } from '$lib/apis/ollama';
 	import { deleteModelById } from '$lib/apis/models';
@@ -27,11 +31,10 @@
 		user,
 		MODEL_DOWNLOAD_POOL,
 		mobile,
-		models,
-		temporaryChatEnabled,
 		settings,
 		config,
-		showSettings
+		showSettings,
+		visibleControls
 	} from '$lib/stores';
 	import { toast } from 'svelte-sonner';
 	import { capitalizeFirstLetter, sanitizeResponseContent, splitStream } from '$lib/utils';
@@ -49,16 +52,20 @@
 	import Switch from '$lib/components/common/Switch.svelte';
 	import ChatBubbleOval from '$lib/components/icons/ChatBubbleOval.svelte';
 	import Keyframes from '$lib/components/icons/Keyframes.svelte';
+	import Cog6 from '$lib/components/icons/Cog6.svelte';
 	import TagSelector from '$lib/components/workspace/common/TagSelector.svelte';
 
 	import ModelItem from './ModelItem.svelte';
+	import { getChatContext } from '$lib/components/chat/context';
+
+	const { models, temporary } = getChatContext();
 
 	const i18n: any = getContext('i18n');
-	const dispatch = createEventDispatcher();
 
 	export let id = '';
 	export let value: string | null = '';
 	export let values: string[] | null = null;
+	export let onModelSelect: (models: string[]) => void = () => {};
 	export let compareEnabled = false;
 	export let multipleEnabled = false;
 	export let disabled = false;
@@ -91,12 +98,21 @@
 	const portal = (node: HTMLElement) => {
 		document.body.appendChild(node);
 		const panel = node.firstElementChild as HTMLElement;
-		const cleanup = autoUpdate(triggerElement!, node, () => {
+		const update = () => {
 			// Let flip measure the full list after content or viewport changes.
 			panel.style.maxHeight = '';
+			const rect = triggerElement!.getBoundingClientRect();
+			const pane = triggerElement!.closest('[data-panel-group]')?.getBoundingClientRect();
+			const height = node.offsetHeight + 2;
+			const side =
+				placement !== 'auto'
+					? placement
+					: pane && pane.bottom - rect.bottom < height && rect.top - pane.top >= height
+						? 'top'
+						: 'bottom';
 			computePosition(triggerElement!, node, {
 				strategy: 'fixed',
-				placement: `${placement === 'auto' ? 'bottom' : placement}-${align}`,
+				placement: `${side}-${align}`,
 				middleware: [
 					offset(2),
 					placement === 'auto' && flip({ padding: 8, crossAxis: false }),
@@ -113,7 +129,8 @@
 				node.style.left = `${x}px`;
 				node.style.top = `${y}px`;
 			});
-		});
+		};
+		const cleanup = autoUpdate(triggerElement!, node, update, { animationFrame: true });
 
 		return {
 			destroy() {
@@ -130,7 +147,19 @@
 	};
 	const focusChatInput = () => {
 		if (!$mobile) {
-			document.getElementById('chat-input')?.focus();
+			document
+				.getElementById(
+					triggerElement?.closest('[data-composer-id]')?.getAttribute('data-composer-id') ??
+						'chat-input'
+				)
+				?.focus();
+		}
+
+		if (
+			$settings?.highContrastMode &&
+			(document.activeElement === document.body || contentElement?.contains(document.activeElement))
+		) {
+			triggerElement?.focus();
 		}
 	};
 
@@ -149,7 +178,7 @@
 				window.setTimeout(focusSearchInput, delay);
 			}
 		} else {
-			document.getElementById(`model-selector-${id}-button`)?.blur();
+			triggerElement?.blur();
 		}
 	};
 
@@ -172,23 +201,36 @@
 		e.preventDefault();
 		e.stopPropagation();
 		show = false;
-		document.getElementById(`model-selector-${id}-button`)?.blur();
+		triggerElement?.blur();
 	};
 
 	const handleKeydown = (e: KeyboardEvent) => {
+		if (e.isComposing || e.keyCode === 229) return;
 		if (show && e.key === 'Escape') {
+			if ((e.target as HTMLElement).closest?.('.model-selector-child-menu')) return;
 			e.preventDefault();
 			e.stopPropagation();
 			show = false;
-			document.getElementById(`model-selector-${id}-button`)?.blur();
+			if ($settings?.highContrastMode) {
+				triggerElement?.focus();
+			} else {
+				triggerElement?.blur();
+			}
 		}
 	};
 
-	let tags = [];
+	$: tags = Array.from(
+		new Set(
+			(items ?? [])
+				.filter((item) => includeHidden || !(item.model?.info?.meta?.hidden ?? false))
+				.flatMap((item) => item.model?.tags ?? [])
+				.map((tag) => tag.name.toLowerCase())
+		)
+	).sort((a, b) => a.localeCompare(b));
 
 	let selectedModel = '';
 	$: selectedValues = values ?? (value ? [value] : []);
-	$: primaryValue = selectedValues[0] ?? value ?? '';
+	$: primaryValue = selectedValues[0] ?? '';
 	$: selectedModel = items.find((item) => item.value === primaryValue) ?? '';
 	$: selectedCount = selectedValues.filter(Boolean).length;
 	$: triggerLabel = selectedModel
@@ -265,8 +307,6 @@
 							return item.model?.connection_type === 'local';
 						} else if (selectedConnectionType === 'external') {
 							return item.model?.connection_type === 'external';
-						} else if (selectedConnectionType === 'direct') {
-							return item.model?.direct;
 						}
 					})
 			: items
@@ -285,8 +325,6 @@
 							return item.model?.connection_type === 'local';
 						} else if (selectedConnectionType === 'external') {
 							return item.model?.connection_type === 'external';
-						} else if (selectedConnectionType === 'direct') {
-							return item.model?.direct;
 						}
 					})
 	).filter((item) => includeHidden || !(item.model?.info?.meta?.hidden ?? false));
@@ -345,9 +383,6 @@
 		...(items.find((item) => item.model?.connection_type === 'external')
 			? [{ value: 'connection:external', label: $i18n.t('External') }]
 			: []),
-		...(items.find((item) => item.model?.direct)
-			? [{ value: 'connection:direct', label: $i18n.t('Direct') }]
-			: []),
 		...tags.map((tag) => ({ value: `tag:${tag}`, label: tag }))
 	];
 
@@ -356,6 +391,17 @@
 		: selectedTag
 			? `tag:${selectedTag}`
 			: '';
+
+	$: if (selectedTag && !modelFilterItems.some((item) => item.value === `tag:${selectedTag}`)) {
+		selectedTag = '';
+	}
+
+	$: if (
+		selectedConnectionType &&
+		!modelFilterItems.some((item) => item.value === `connection:${selectedConnectionType}`)
+	) {
+		selectedConnectionType = '';
+	}
 
 	const setModelFilter = (filterValue: string) => {
 		if (!filterValue) {
@@ -404,6 +450,7 @@
 		if (!enabled && values) {
 			values = [primaryValue || selectedValues[0] || ''];
 			value = values[0];
+			onModelSelect(values);
 		}
 	};
 
@@ -420,11 +467,13 @@
 
 				values = nextValues.length ? nextValues : [item.value];
 				value = values[0];
+				onModelSelect(values);
 				return;
 			}
 
 			values = [item.value];
 			value = item.value;
+			onModelSelect(values);
 			show = false;
 			window.setTimeout(focusChatInput, 0);
 			return;
@@ -458,7 +507,7 @@
 			return;
 		}
 
-		const [res, controller] = await pullModel(localStorage.token, sanitizedModelTag, '0').catch(
+		const [res, controller] = await pullModel(getAccessToken(), sanitizedModelTag, '0').catch(
 			(error) => {
 				toast.error(`${error}`);
 				return null;
@@ -550,12 +599,7 @@
 					})
 				);
 
-				models.set(
-					await getModels(
-						localStorage.token,
-						$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-					)
-				);
+				models.set(await getModels(getAccessToken()));
 			} else {
 				toast.error($i18n.t('Download canceled'));
 			}
@@ -569,7 +613,7 @@
 	};
 
 	const setOllamaVersion = async () => {
-		ollamaVersion = await getOllamaVersion(localStorage.token).catch((error) => false);
+		ollamaVersion = await getOllamaVersion(getAccessToken()).catch((error) => false);
 	};
 
 	const downloadProviderModelHandler = async (connection) => {
@@ -604,7 +648,7 @@
 
 		try {
 			const res = await downloadProviderModel(
-				localStorage.token,
+				getAccessToken(),
 				connection.idx,
 				model,
 				controller.signal
@@ -628,7 +672,7 @@
 					if (controller.signal.aborted) break;
 
 					const status = await getProviderModelDownloadStatus(
-						localStorage.token,
+						getAccessToken(),
 						connection.idx,
 						jobId,
 						controller.signal
@@ -678,12 +722,7 @@
 						modelName: model
 					})
 				);
-				models.set(
-					await getModels(
-						localStorage.token,
-						$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-					)
-				);
+				models.set(await getModels(getAccessToken()));
 			}
 		} catch (error) {
 			if (!controller.signal.aborted) {
@@ -712,7 +751,7 @@
 			return;
 		}
 
-		const openaiConfig = await getOpenAIConfig(localStorage.token).catch(() => null);
+		const openaiConfig = await getOpenAIConfig(getAccessToken()).catch(() => null);
 		providerDownloadConnections = openaiConfig?.ENABLE_OPENAI_API
 			? (openaiConfig.OPENAI_API_BASE_URLS ?? [])
 					.map((url: string, idx: number) => {
@@ -731,17 +770,6 @@
 					.filter((connection) => MANAGEMENT_PROVIDERS.has(connection.provider))
 			: [];
 	};
-
-	onMount(() => {
-		if (items) {
-			tags = items
-				.filter((item) => includeHidden || !(item.model?.info?.meta?.hidden ?? false))
-				.flatMap((item) => item.model?.tags ?? [])
-				.map((tag) => tag.name.toLowerCase());
-			// Remove duplicates and sort
-			tags = Array.from(new Set(tags)).sort((a, b) => a.localeCompare(b));
-		}
-	});
 
 	const cancelModelPullHandler = async (model: string) => {
 		const { reader, abortController, providerLabel } = $MODEL_DOWNLOAD_POOL[model];
@@ -770,18 +798,13 @@
 	};
 
 	const unloadModelHandler = async (model: string) => {
-		const res = await unloadModel(localStorage.token, model).catch((error) => {
+		const res = await unloadModel(getAccessToken(), model).catch((error) => {
 			toast.error($i18n.t('Error unloading model: {{error}}', { error }));
 		});
 
 		if (res) {
 			toast.success($i18n.t('Model unloaded successfully'));
-			models.set(
-				await getModels(
-					localStorage.token,
-					$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-				)
-			);
+			models.set(await getModels(getAccessToken()));
 		}
 	};
 
@@ -802,14 +825,14 @@
 
 		if (model?.info?.base_model_id) {
 			// Workspace model: only delete the workspace model record, not the underlying base model
-			const res = await deleteModelById(localStorage.token, model.id).catch((error) => {
+			const res = await deleteModelById(getAccessToken(), model.id).catch((error) => {
 				toast.error($i18n.t('Error deleting model: {{error}}', { error }));
 				return null;
 			});
 			success = !!res;
 		} else {
 			// Base Ollama model: delete from Ollama directly
-			const res = await deleteModel(localStorage.token, model.id).catch((error) => {
+			const res = await deleteModel(getAccessToken(), model.id).catch((error) => {
 				toast.error($i18n.t('Error deleting model: {{error}}', { error }));
 				return null;
 			});
@@ -826,12 +849,7 @@
 				value = '';
 			}
 
-			models.set(
-				await getModels(
-					localStorage.token,
-					$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-				)
-			);
+			models.set(await getModels(getAccessToken()));
 		}
 
 		deleteModelTarget = null;
@@ -902,21 +920,16 @@
 		on:click={toggleOpen}
 	>
 		<div
-			class="flex w-full min-w-0 text-left px-0.5 bg-transparent {triggerClassName} justify-between {($settings?.highContrastMode ??
+			class="flex w-full min-w-0 text-start px-0.5 bg-transparent {triggerClassName} justify-between {($settings?.highContrastMode ??
 			false)
-				? 'dark:placeholder-gray-100 placeholder-gray-800'
-				: 'placeholder-gray-400'}"
+				? 'dark:placeholder-base-100 placeholder-base-800'
+				: 'placeholder-base-400'}"
 			on:mouseenter={async () => {
-				models.set(
-					await getModels(
-						localStorage.token,
-						$config?.features?.enable_direct_connections && ($settings?.directConnections ?? null)
-					)
-				);
+				models.set(await getModels(getAccessToken()));
 			}}
 		>
 			<span class="min-w-0 flex-1 truncate">{triggerLabel}</span>
-			<ChevronDown className="ml-1 size-2.5 shrink-0 self-center" strokeWidth="2.5" />
+			<ChevronDown className="ms-1 size-2.5 shrink-0 self-center" strokeWidth="2.5" />
 		</div>
 	</button>
 
@@ -928,22 +941,32 @@
 		>
 			<div
 				class="z-40 {className ??
-					'w-[20rem]'} max-w-[calc(100vw-1rem)] justify-start rounded-xl border border-gray-100 bg-white p-0.5 shadow-lg outline-hidden dark:border-gray-800 dark:bg-gray-850 dark:text-white flex flex-col overflow-hidden"
+					'w-[20rem]'} max-w-[calc(100vw-1rem)] justify-start rounded-xl border border-base-100 bg-base-0 p-0.5 shadow-lg outline-hidden dark:border-base-800 dark:bg-base-850 dark:text-base-0 flex flex-col overflow-hidden"
 				transition:flyAndScale
 			>
 				<slot>
 					{#if searchEnabled}
-						<div class="my-0.5 flex ml-2 mr-0.5 h-[1.6875rem] shrink-0 items-center gap-2">
+						<div class="my-0.5 flex ms-2 me-0.5 h-[1.6875rem] shrink-0 items-center gap-2">
 							<Search className=" size-3.5 shrink-0" strokeWidth="2" />
 
 							<input
 								id="model-search-input"
 								bind:value={searchValue}
-								class="w-full bg-transparent text-[0.8125rem] font-normal outline-hidden placeholder:text-gray-400 dark:placeholder:text-gray-500"
+								class="w-full bg-transparent text-[0.8125rem] font-normal outline-hidden placeholder:text-base-400 dark:placeholder:text-base-500"
 								placeholder={searchPlaceholder ?? $i18n.t('Search a model')}
 								autocomplete="off"
 								aria-label={$i18n.t('Search In Models')}
+								role="combobox"
+								aria-autocomplete="list"
+								aria-expanded={filteredItems.length + downloadTargets.length > 0}
+								aria-controls="model-selector-list"
+								aria-activedescendant={filteredItems.length + downloadTargets.length > 0 &&
+								(selectedModelIdx >= filteredItems.length ||
+									(selectedModelIdx >= visibleStart && selectedModelIdx < visibleEnd))
+									? `model-option-${selectedModelIdx}`
+									: undefined}
 								on:keydown={(e) => {
+									if (e.isComposing || e.keyCode === 229) return;
 									if (e.code === 'Enter') {
 										if (selectedModelIdx >= filteredItems.length) {
 											const target = downloadTargets[selectedModelIdx - filteredItems.length];
@@ -968,6 +991,18 @@
 										selectedModelIdx = 0;
 									}
 
+									if (
+										listContainer &&
+										selectedModelIdx < filteredItems.length &&
+										(selectedModelIdx < visibleStart || selectedModelIdx >= visibleEnd)
+									) {
+										listScrollTop = Math.max(
+											0,
+											selectedModelIdx * ITEM_HEIGHT - 128 + ITEM_HEIGHT / 2
+										);
+										listContainer.scrollTop = listScrollTop;
+									}
+
 									const item = document.querySelector(`[data-arrow-selected="true"]`);
 									item?.scrollIntoView({
 										block: 'center',
@@ -977,19 +1012,21 @@
 								}}
 							/>
 
-							{#if modelFilterItems.length > 0 || (multipleEnabled && items.length > 0)}
-								<div class="flex min-w-0 shrink-0 items-center gap-0.5">
+							{#if modelFilterItems.length > 0 || (multipleEnabled && items.length > 0) || $user?.role === 'admin'}
+								<div class="flex min-w-0 shrink-0 items-center">
 									{#if multipleEnabled && items.length > 0}
 										<Tooltip content={$i18n.t('Compare')}>
 											<button
 												type="button"
-												class="focus-ring flex size-[1.375rem] shrink-0 items-center justify-center rounded-lg transition-colors duration-100 {compareEnabled
+												class="focus-ring flex {($settings?.highContrastMode ?? false)
+													? 'size-6'
+													: 'size-[1.375rem]'} shrink-0 items-center justify-center rounded-lg transition-colors duration-100 {compareEnabled
 													? ($settings?.highContrastMode ?? false)
-														? 'bg-gray-200 text-gray-900 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-100 dark:hover:bg-gray-800'
-														: 'bg-gray-50 text-gray-700 hover:bg-gray-50 dark:bg-gray-800/60 dark:text-gray-200 dark:hover:bg-gray-800/60'
+														? 'bg-base-200 text-base-900 hover:bg-base-200 dark:bg-base-800 dark:text-base-100 dark:hover:bg-base-800'
+														: 'bg-base-50 text-base-700 hover:bg-base-50 dark:bg-base-800/60 dark:text-base-200 dark:hover:bg-base-800/60'
 													: ($settings?.highContrastMode ?? false)
-														? 'text-gray-700 hover:bg-gray-200 hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-gray-100'
-														: 'text-gray-500 hover:bg-gray-50/40 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800/40 dark:hover:text-gray-100'}"
+														? 'text-base-700 hover:bg-base-200 hover:text-base-900 dark:text-base-300 dark:hover:bg-base-800 dark:hover:text-base-100'
+														: 'text-base-500 hover:bg-base-50/40 hover:text-base-900 dark:text-base-400 dark:hover:bg-base-800/40 dark:hover:text-base-100'}"
 												aria-label={$i18n.t('Compare')}
 												aria-pressed={compareEnabled}
 												on:click={() => {
@@ -1009,20 +1046,51 @@
 											items={modelFilterItems}
 											triggerClass="relative flex h-[1.375rem] max-w-32 items-center gap-0.5 rounded-xl bg-transparent px-1.5 text-[0.6875rem] font-normal transition-colors duration-100 {($settings?.highContrastMode ??
 											false)
-												? 'text-gray-700 hover:bg-gray-200 hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-gray-100'
-												: 'text-gray-500 hover:bg-gray-50/40 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800/40 dark:hover:text-gray-100'}"
+												? 'text-base-700 hover:bg-base-200 hover:text-base-900 dark:text-base-300 dark:hover:bg-base-800 dark:hover:text-base-100'
+												: 'text-base-500 hover:bg-base-50/40 hover:text-base-900 dark:text-base-400 dark:hover:bg-base-800/40 dark:hover:text-base-100'}"
 											itemClass="flex h-[1.6875rem] w-full cursor-pointer items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem] capitalize {($settings?.highContrastMode ??
 											false)
-												? 'hover:bg-gray-200 hover:text-gray-900 dark:hover:bg-gray-800 dark:hover:text-gray-100'
-												: 'hover:bg-gray-50/40 hover:text-gray-900 dark:hover:bg-gray-800/40 dark:hover:text-gray-100'}"
+												? 'hover:bg-base-200 hover:text-base-900 dark:hover:bg-base-800 dark:hover:text-base-100'
+												: 'hover:bg-base-50/40 hover:text-base-900 dark:hover:bg-base-800/40 dark:hover:text-base-100'}"
 											contentClass="min-w-36 model-selector-child-menu"
 											onChange={setModelFilter}
 										/>
+									{/if}
+
+									{#if $user?.role === 'admin'}
+										<Tooltip content={$i18n.t('Settings')}>
+											<button
+												type="button"
+												class="focus-ring flex {($settings?.highContrastMode ?? false)
+													? 'size-6'
+													: 'h-[1.375rem] w-5'} shrink-0 items-center justify-center rounded-lg transition-colors duration-100 {($settings?.highContrastMode ??
+												false)
+													? 'text-base-700 hover:bg-base-200 hover:text-base-900 dark:text-base-300 dark:hover:bg-base-800 dark:hover:text-base-100'
+													: 'text-base-500 hover:bg-base-50/40 hover:text-base-900 dark:text-base-400 dark:hover:bg-base-800/40 dark:hover:text-base-100'}"
+												aria-label={$i18n.t('Settings')}
+												on:click={() => {
+													show = false;
+													showSettings.set('admin:connections');
+												}}
+											>
+												<Cog6 className="size-3" />
+											</button>
+										</Tooltip>
 									{/if}
 								</div>
 							{/if}
 						</div>
 					{/if}
+
+					<div class="sr-only" aria-live="polite" aria-atomic="true">
+						{#if sanitizedSearchValue}
+							{filteredItems.length === 0
+								? $i18n.t('No results found')
+								: filteredItems.length === 1
+									? $i18n.t('1 item')
+									: $i18n.t('{{count}} items', { count: filteredItems.length })}
+						{/if}
+					</div>
 
 					<div class="group relative flex min-h-0 flex-1 flex-col">
 						{#if filteredItems.length === 0}
@@ -1031,16 +1099,16 @@
 									class="my-2 flex w-full flex-col items-start justify-center px-4 py-3 text-start"
 								>
 									<div
-										class="mb-0.5 text-xs font-normal leading-4 text-gray-800 dark:text-gray-100"
+										class="mb-0.5 text-xs font-normal leading-4 text-base-800 dark:text-base-100"
 									>
 										{$i18n.t('No models available')}
 									</div>
-									<div class="w-full text-[0.6875rem] leading-3.5 text-gray-500 dark:text-gray-400">
+									<div class="w-full text-[0.6875rem] leading-3.5 text-base-500 dark:text-base-400">
 										{$i18n.t('Connect to an AI provider to start chatting')}
 									</div>
 									<button
 										type="button"
-										class="focus-ring mt-3 rounded-lg px-0 py-1 text-[0.6875rem] font-normal leading-none text-gray-600 underline-offset-2 transition-colors duration-100 hover:text-gray-800 hover:underline focus:outline-hidden focus:underline dark:text-gray-300 dark:hover:text-gray-100"
+										class="focus-ring mt-3 rounded-lg px-0 py-1 text-[0.6875rem] font-normal leading-none text-base-600 underline-offset-2 transition-colors duration-100 hover:text-base-800 hover:underline focus:outline-hidden focus:underline dark:text-base-300 dark:hover:text-base-100"
 										on:click={() => {
 											show = false;
 											showSettings.set('admin:connections');
@@ -1052,7 +1120,7 @@
 							{:else}
 								<div class="">
 									<div
-										class="flex min-h-8 items-center rounded-xl px-2 text-[0.8125rem] text-gray-700 dark:text-gray-100"
+										class="flex min-h-8 items-center rounded-xl px-2 text-[0.8125rem] text-base-700 dark:text-base-100"
 									>
 										{$i18n.t('No results found')}
 									</div>
@@ -1063,6 +1131,7 @@
 							<div
 								class="min-h-0 flex-1 overflow-y-auto"
 								style="max-height: 18rem;"
+								id="model-selector-list"
 								role="listbox"
 								aria-label={$i18n.t('Available models')}
 								bind:this={listContainer}
@@ -1075,7 +1144,8 @@
 								{#each filteredItems.slice(visibleStart, visibleEnd) as item, i (item.value)}
 									{@const index = visibleStart + i}
 									<ModelItem
-										{selectedModelIdx}
+										onComment={(request) => (comments = request)}
+										bind:selectedModelIdx
 										{item}
 										{index}
 										value={primaryValue}
@@ -1106,29 +1176,30 @@
 									placement="top-start"
 								>
 									<div
+										id="model-option-{filteredItems.length + targetIndex}"
 										role="option"
 										aria-selected={selectedModelIdx === filteredItems.length + targetIndex}
 										data-arrow-selected={selectedModelIdx === filteredItems.length + targetIndex}
-										class="flex h-8 w-full select-none items-center gap-2 rounded-xl px-2 text-left text-[0.8125rem] font-normal text-gray-700 outline-hidden transition-colors duration-75 dark:text-gray-100 {selectedModelIdx ===
+										class="flex h-8 w-full select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100 {selectedModelIdx ===
 										filteredItems.length + targetIndex
 											? ($settings?.highContrastMode ?? false)
-												? 'bg-gray-200 dark:bg-gray-800'
-												: 'bg-gray-50/70 dark:bg-gray-800/60'
+												? 'bg-base-200 dark:bg-base-800'
+												: 'bg-base-50/70 dark:bg-base-800/60'
 											: ''}"
 									>
-										<Spinner className="size-3 shrink-0 text-gray-400 dark:text-gray-500" />
+										<Spinner className="size-3 shrink-0 text-base-400 dark:text-base-500" />
 										<div class="min-w-0 flex-1 truncate">
 											{$i18n.t('Downloading "{{searchValue}}"', { searchValue: searchValue })}
 										</div>
 										{#if 'pullProgress' in target.download}
 											<div
-												class="shrink-0 text-[0.6875rem] tabular-nums text-gray-500 dark:text-gray-400"
+												class="shrink-0 text-[0.6875rem] tabular-nums text-base-500 dark:text-base-400"
 											>
 												{target.download.pullProgress}%
 											</div>
 										{/if}
 										<button
-											class="focus-ring flex size-4 shrink-0 items-center justify-center rounded text-gray-400 hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300"
+											class="focus-ring flex size-4 shrink-0 items-center justify-center rounded text-base-400 hover:text-base-600 dark:text-base-500 dark:hover:text-base-300"
 											aria-label={$i18n.t('Cancel download of {{model}}', { model: searchValue })}
 											on:click|stopPropagation={() => {
 												cancelModelPullHandler(target.poolKey);
@@ -1158,28 +1229,29 @@
 								<Tooltip content={target.actionLabel} placement="top-start">
 									<button
 										type="button"
+										id="model-option-{filteredItems.length + targetIndex}"
 										role="option"
 										aria-selected={selectedModelIdx === filteredItems.length + targetIndex}
 										data-arrow-selected={selectedModelIdx === filteredItems.length + targetIndex}
-										class="focus-ring flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-xl px-2 text-left text-[0.8125rem] font-normal text-gray-700 outline-hidden transition-colors duration-75 dark:text-gray-100 {($settings?.highContrastMode ??
+										class="focus-ring flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100 {($settings?.highContrastMode ??
 										false)
-											? 'hover:bg-gray-200 dark:hover:bg-gray-800'
-											: 'hover:bg-gray-50/40 dark:hover:bg-gray-800/40'} {selectedModelIdx ===
+											? 'hover:bg-base-200 dark:hover:bg-base-800'
+											: 'hover:bg-base-50/40 dark:hover:bg-base-800/40'} {selectedModelIdx ===
 										filteredItems.length + targetIndex
 											? ($settings?.highContrastMode ?? false)
-												? 'bg-gray-200 dark:bg-gray-800'
-												: 'bg-gray-50/70 dark:bg-gray-800/60'
+												? 'bg-base-200 dark:bg-base-800'
+												: 'bg-base-50/70 dark:bg-base-800/60'
 											: ''}"
 										on:click={() => {
 											downloadModelHandler(target);
 										}}
 									>
-										<Download className="size-3.5 shrink-0 text-gray-400 dark:text-gray-500" />
+										<Download className="size-3.5 shrink-0 text-base-400 dark:text-base-500" />
 										<div class="min-w-0 flex-1 truncate">
 											{$i18n.t('Download "{{searchValue}}"', { searchValue: searchValue })}
 										</div>
 										<div
-											class="shrink-0 truncate text-[0.6875rem] text-gray-500 dark:text-gray-400"
+											class="shrink-0 truncate text-[0.6875rem] text-base-500 dark:text-base-400"
 										>
 											{target.label}
 										</div>
@@ -1198,9 +1270,9 @@
 								placement="top-start"
 							>
 								<div
-									class="flex h-8 w-full select-none items-center gap-2 rounded-xl px-2 text-left text-[0.8125rem] font-normal text-gray-700 outline-hidden transition-colors duration-75 dark:text-gray-100"
+									class="flex h-8 w-full select-none items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] font-normal text-base-700 outline-hidden transition-colors duration-75 dark:text-base-100"
 								>
-									<Spinner className="size-3 shrink-0 text-gray-400 dark:text-gray-500" />
+									<Spinner className="size-3 shrink-0 text-base-400 dark:text-base-500" />
 									<div class="min-w-0 flex-1 truncate">
 										{$i18n.t('Downloading "{{name}}"', {
 											name: downloadName
@@ -1210,13 +1282,13 @@
 									</div>
 									{#if 'pullProgress' in download}
 										<div
-											class="shrink-0 text-[0.6875rem] tabular-nums text-gray-500 dark:text-gray-400"
+											class="shrink-0 text-[0.6875rem] tabular-nums text-base-500 dark:text-base-400"
 										>
 											{download.pullProgress}%
 										</div>
 									{/if}
 									<button
-										class="focus-ring flex size-4 shrink-0 items-center justify-center rounded text-gray-400 hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300"
+										class="focus-ring flex size-4 shrink-0 items-center justify-center rounded text-base-400 hover:text-base-600 dark:text-base-500 dark:hover:text-base-300"
 										aria-label={$i18n.t('Cancel download of {{model}}', { model: downloadName })}
 										on:click|stopPropagation={() => {
 											cancelModelPullHandler(model);
@@ -1245,11 +1317,18 @@
 						{/each}
 					</div>
 
-					{#if showSetDefault}
-						<div class="flex shrink-0 items-center justify-end px-2 py-1 leading-none">
+					{#if showSetDefault && $visibleControls['models.set_default']}
+						<div
+							class="flex shrink-0 items-center justify-end px-2 leading-none {($settings?.highContrastMode ??
+							false)
+								? ''
+								: 'py-1'}"
+						>
 							<button
 								type="button"
-								class="focus-ring text-[0.65rem] font-normal leading-none text-gray-500 underline-offset-2 transition-colors duration-100 hover:text-gray-700 hover:underline dark:text-gray-500 dark:hover:text-gray-300"
+								class="focus-ring {($settings?.highContrastMode ?? false)
+									? 'inline-flex min-h-6 items-center'
+									: ''} text-[0.65rem] font-normal leading-none text-base-500 underline-offset-2 transition-colors duration-100 hover:text-base-700 hover:underline dark:text-base-500 dark:hover:text-base-300"
 								on:click|stopPropagation={setDefaultHandler}
 							>
 								{$i18n.t('Set as default')}
@@ -1269,3 +1348,5 @@
 		</div>
 	{/if}
 </div>
+
+<Comments modal bind:view={comments} />
